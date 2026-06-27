@@ -285,6 +285,9 @@ def pdf_to_mp3(pdf_path, mp3_path, start_num=0, lang='KR', device='cpu'):
         logger.info(f"[5단계] MP3 생성 시작 (총 {total_chunks}개, 시작: {start_num})")
         print("=" * 60)
         
+        # 자동 복구로도 처리하지 못해 건너뛴 청크 기록
+        failed_chunks = []
+        
         for i in range(start_num, total_chunks):
             logger.info(f"\n{'='*60}")
             logger.info(f"청크 {i+1}/{total_chunks} 처리 시작")
@@ -314,13 +317,23 @@ def pdf_to_mp3(pdf_path, mp3_path, start_num=0, lang='KR', device='cpu'):
                 text_to_mp3_optimized(model, speaker_ids, chunk_text, mp3_file_name, speed, lang)
                 logger.info(f"MP3 생성 완료: {mp3_file_name}")
                 log_memory_status(f"AFTER_TTS_CHUNK_{i}")
+                # 처리 완료
+                print(f"  ✓ 완료: {mp3_file_name}")
             except Exception as tts_error:
+                # 자동 복구로도 처리하지 못한 청크는 전체를 중단시키지 않고
+                # 해당 청크만 건너뛴 뒤 로그로 남기고 다음 청크를 계속 처리한다.
+                failed_chunks.append((i, str(tts_error)))
                 logger.error(f"TTS 변환 오류 (청크 {i}): {tts_error}")
                 logger.error(traceback.format_exc())
-                raise
-            
-            # 처리 완료
-            print(f"  ✓ 완료: {mp3_file_name}")
+                logger.warning(f"⚠️ 청크 {i+1}/{total_chunks} 건너뜀 (다음 청크 계속 진행)")
+                print(f"  ⏭️  청크 {i+1} 건너뜀 (오류: {tts_error})")
+                # 청크 텍스트 메모리 해제 후 다음 청크로
+                try:
+                    del chunk_text
+                except Exception:
+                    pass
+                force_memory_cleanup()
+                continue
             
             # 청크 텍스트 메모리 해제
             logger.debug("청크 텍스트 메모리 해제")
@@ -333,9 +346,17 @@ def pdf_to_mp3(pdf_path, mp3_path, start_num=0, lang='KR', device='cpu'):
             log_memory_status(f"AFTER_CLEANUP_CHUNK_{i}")
             
         print("\n" + "=" * 60)
-        print("✓ 모든 MP3 파일 생성 완료!")
+        if failed_chunks:
+            print(f"✓ MP3 파일 생성 완료 (건너뛴 청크 {len(failed_chunks)}개)")
+            print("⏭️  건너뛴 청크 목록:")
+            for chunk_idx, err in failed_chunks:
+                print(f"   - 청크 {chunk_idx+1}: {err}")
+            print(f"   (자동 복구 불가 문자는 {IGNORE_CHARS_FILE} 에 기록되었습니다)")
+            logger.warning(f"건너뛴 청크 {len(failed_chunks)}개: {failed_chunks}")
+        else:
+            print("✓ 모든 MP3 파일 생성 완료!")
         logger.info("="*60)
-        logger.info("모든 MP3 파일 생성 완료")
+        logger.info(f"MP3 파일 생성 완료 (건너뛴 청크: {len(failed_chunks)}개)")
         log_memory_status("ALL_DONE")
             
     except Exception as e:
@@ -343,7 +364,6 @@ def pdf_to_mp3(pdf_path, mp3_path, start_num=0, lang='KR', device='cpu'):
         logger.error(traceback.format_exc())
         log_memory_status("ERROR_STATE")
         print(f"\n❌ 오류 발생: {e}")
-        import traceback
         traceback.print_exc()
     finally:
         # 모든 작업 완료 후 모델 해제
@@ -355,11 +375,36 @@ def pdf_to_mp3(pdf_path, mp3_path, start_num=0, lang='KR', device='cpu'):
         print("\n[최종] 모든 작업이 완료되었습니다.")
         logger.info("[최종] 프로그램 종료")
 
-def text_to_mp3_optimized(model, speaker_ids, text, mp3_path, speed=1.25, lang='KR'):
+def _extract_bad_char_from_keyerror(err):
+    """
+    KeyError 객체에서 문제를 일으킨 '처리 불가 문자'를 추출한다.
+    예: KeyError('ᆰ') -> 'ᆰ'
+
+    Returns:
+        str or None: 추출된 문자 (단일 문자가 아니면 None)
+    """
+    try:
+        args = err.args
+        if args and isinstance(args[0], str):
+            return args[0]
+    except Exception:
+        pass
+    return None
+
+
+def text_to_mp3_optimized(model, speaker_ids, text, mp3_path, speed=1.25, lang='KR',
+                          max_retries=10):
     """
     최적화된 텍스트-음성 변환 함수
     이미 로딩된 모델을 재사용하여 메모리 절약
-    
+
+    🔁 처리 불가 문자 자동 복구:
+       TTS 엔진이 처리하지 못하는 문자(KeyError)를 만나면
+       1) 해당 문자를 ignore_chars.cfg 에 자동 저장하고
+       2) 텍스트에서 그 문자를 제거한 뒤
+       3) 다시 변환을 시도한다 (최대 max_retries 회).
+       => 매번 코드를 고쳐 재실행할 필요 없이 자동으로 넘어간다.
+
     Args:
         model: 이미 로딩된 TTS 모델 인스턴스
         speaker_ids: 스피커 ID 딕셔너리
@@ -367,18 +412,55 @@ def text_to_mp3_optimized(model, speaker_ids, text, mp3_path, speed=1.25, lang='
         mp3_path: 저장할 MP3 파일 경로
         speed: 재생 속도
         lang: 언어 코드
+        max_retries: 처리 불가 문자 제거 후 재시도 최대 횟수
     """
-    try:
-        logger.debug(f"TTS 변환 시작: {len(text)} 문자 -> {mp3_path}")
-        log_memory_status("BEFORE_TTS_CALL")
-        model.tts_to_file(text, speaker_ids[lang], mp3_path, speed=speed, quiet=True)
-        log_memory_status("AFTER_TTS_CALL")
-        logger.debug(f"TTS 변환 완료: {mp3_path}")
-    except Exception as e:
-        logger.error(f"음성 변환 중 오류 발생: {e}")
-        logger.error(traceback.format_exc())
-        print(f"음성 변환 중 오류 발생: {e}")
-        raise
+    # 시작 전에 이미 .cfg 에 등록된 문자를 한 번 더 제거 (안전망)
+    text = remove_ignore_chars_from_text(text)
+
+    attempt = 0
+    while True:
+        try:
+            logger.debug(f"TTS 변환 시작: {len(text)} 문자 -> {mp3_path} (시도 {attempt + 1})")
+            log_memory_status("BEFORE_TTS_CALL")
+            model.tts_to_file(text, speaker_ids[lang], mp3_path, speed=speed, quiet=True)
+            log_memory_status("AFTER_TTS_CALL")
+            logger.debug(f"TTS 변환 완료: {mp3_path}")
+            return  # 성공
+
+        except KeyError as ke:
+            # 처리 불가 문자(예: 'ᆰ') 로 인한 오류 -> 자동 등록 후 재시도
+            bad_char = _extract_bad_char_from_keyerror(ke)
+            attempt += 1
+
+            if bad_char is None or attempt > max_retries:
+                logger.error(
+                    f"처리 불가 문자 자동 복구 실패 (시도 {attempt}회): {ke}"
+                )
+                logger.error(traceback.format_exc())
+                print(f"  ⚠️ 처리 불가 문자 자동 복구 실패: {ke}")
+                raise
+
+            logger.warning(
+                f"처리 불가 문자 발견: {bad_char!r} (U+{ord(bad_char):04X}) "
+                f"-> 자동 등록 후 제거하고 재시도합니다. (시도 {attempt}/{max_retries})"
+            )
+            print(f"  ⚠️ 처리 불가 문자 {bad_char!r}(U+{ord(bad_char):04X}) 발견 → 제거 후 재시도")
+
+            # 1) ignore_chars.cfg 에 자동 저장 (다음 실행부터 자동 skip)
+            add_ignore_chars([bad_char])
+            # 2) 현재 텍스트에서도 제거하고 재시도
+            new_text = text.replace(bad_char, '')
+            if new_text == text:
+                # 제거했는데도 텍스트가 그대로면 무한 루프 방지
+                logger.error(f"문자 {bad_char!r} 제거 후에도 텍스트 변화 없음 - 중단")
+                raise
+            text = new_text
+
+        except Exception as e:
+            logger.error(f"음성 변환 중 오류 발생: {e}")
+            logger.error(traceback.format_exc())
+            print(f"음성 변환 중 오류 발생: {e}")
+            raise
 
 def text_to_mp3(text, mp3_path, lang):
     """
@@ -613,8 +695,161 @@ def remove_ignore_patterns(text, patterns):
     return text, removal_stats
 
 
+# ============================================================
+# 처리 불가 문자(.cfg) 자동 관리 시스템
+# ------------------------------------------------------------
+# TTS 엔진이 처리하지 못하는 문자(KeyError 유발 문자)를
+# ignore_chars.cfg 에 자동 저장하고, 다음 실행부터는 자동으로 제거한다.
+# ============================================================
+
+# 처리 불가 문자 설정 파일명 (pdf2mp3.py 와 같은 디렉터리에 저장)
+IGNORE_CHARS_FILE = 'ignore_chars.cfg'
+
+# 실행 중 메모리에 캐시되는 처리 불가 문자 집합
+_ignore_chars_cache = None
+
+
+def _get_ignore_chars_path(ignore_file=IGNORE_CHARS_FILE):
+    """ignore_chars.cfg 의 절대 경로 반환 (항상 스크립트 디렉터리 기준)"""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(script_dir, ignore_file)
+
+
+def load_ignore_chars(ignore_file=IGNORE_CHARS_FILE, force_reload=False):
+    """
+    ignore_chars.cfg 에서 처리 불가 문자 목록을 로드한다.
+
+    파일 형식: 한 줄에 한 문자(또는 '\\uXXXX' 형식의 유니코드 이스케이프).
+    '#' 으로 시작하는 줄은 주석으로 무시한다.
+
+    Returns:
+        set: 처리에서 제외할 문자 집합
+    """
+    global _ignore_chars_cache
+
+    # 메모리 캐시 사용 (반복 파일 I/O 방지)
+    if _ignore_chars_cache is not None and not force_reload:
+        return _ignore_chars_cache
+
+    chars = set()
+    path = _get_ignore_chars_path(ignore_file)
+
+    if not os.path.exists(path):
+        logger.debug(f"ignore_chars.cfg 없음 (정상): {path}")
+        _ignore_chars_cache = chars
+        return chars
+
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                raw = line.rstrip('\n')
+                stripped = raw.strip()
+                # 빈 줄/주석(줄 전체) 무시
+                if not stripped or stripped.startswith('#'):
+                    continue
+                # 인라인 주석 제거: 첫 번째 토큰만 사용 (탭/공백 이후는 주석)
+                token = stripped.split('\t', 1)[0].split('#', 1)[0].strip()
+                if not token:
+                    continue
+                # '\\uXXXX' 형식 지원 (예: \\u11b0) - 권장 저장 형식
+                if token.lower().startswith('\\u'):
+                    try:
+                        ch = chr(int(token[2:], 16))
+                        chars.add(ch)
+                        continue
+                    except ValueError:
+                        logger.warning(f"ignore_chars.cfg 잘못된 유니코드 표기 무시: {token!r}")
+                        continue
+                # 일반 표기: 토큰의 각 문자를 모두 등록 (공백 제외)
+                for ch in token:
+                    if not ch.isspace():
+                        chars.add(ch)
+
+        if chars:
+            logger.info(f"ignore_chars.cfg 로드: {len(chars)}개 문자 제외 대상")
+            logger.debug("제외 문자: " + ", ".join(
+                f"{c!r}(U+{ord(c):04X})" for c in sorted(chars)
+            ))
+    except Exception as e:
+        logger.error(f"ignore_chars.cfg 읽기 오류 ({path}): {e}")
+
+    _ignore_chars_cache = chars
+    return chars
+
+
+def add_ignore_chars(new_chars, ignore_file=IGNORE_CHARS_FILE):
+    """
+    새로 발견된 처리 불가 문자를 ignore_chars.cfg 에 추가 저장한다.
+    이미 등록된 문자는 중복 저장하지 않는다.
+
+    Args:
+        new_chars (iterable): 새로 추가할 문자들
+
+    Returns:
+        set: 이번 호출로 '새롭게' 추가된 문자 집합
+    """
+    global _ignore_chars_cache
+
+    existing = load_ignore_chars(ignore_file)
+    to_add = {c for c in new_chars if c and c not in existing}
+
+    if not to_add:
+        return set()
+
+    path = _get_ignore_chars_path(ignore_file)
+    try:
+        # 파일이 없으면 헤더 주석을 먼저 작성
+        write_header = not os.path.exists(path)
+        with open(path, 'a', encoding='utf-8') as f:
+            if write_header:
+                f.write("# TTS 처리 불가 문자 목록 (자동 생성/관리)\n")
+                f.write("# 형식: \\uXXXX (유니코드 코드포인트). 뒤의 주석(# ...)은 참고용.\n")
+                f.write("# 한 줄에 한 문자. 직접 문자를 적어도 되지만 \\uXXXX 형식을 권장합니다.\n")
+            for ch in sorted(to_add):
+                # 파싱 안전성을 위해 \\uXXXX 이스케이프 형식으로 저장하고,
+                # 사람이 알아보기 쉽게 실제 문자를 주석으로 덧붙인다.
+                f.write(f"\\u{ord(ch):04x}\t# '{ch}' (자동 추가)\n")
+
+        # 캐시 갱신
+        if _ignore_chars_cache is None:
+            _ignore_chars_cache = set()
+        _ignore_chars_cache |= to_add
+
+        logger.warning(
+            f"⚠️ 처리 불가 문자 {len(to_add)}개를 ignore_chars.cfg 에 자동 등록: "
+            + ", ".join(f"{c!r}(U+{ord(c):04X})" for c in sorted(to_add))
+        )
+        print(f"  📝 처리 불가 문자 {len(to_add)}개를 {IGNORE_CHARS_FILE} 에 자동 등록했습니다.")
+    except Exception as e:
+        logger.error(f"ignore_chars.cfg 저장 오류 ({path}): {e}")
+
+    return to_add
+
+
+def remove_ignore_chars_from_text(text, ignore_chars=None):
+    """
+    텍스트에서 처리 불가 문자(.cfg 등록 문자)를 제거한다.
+
+    Args:
+        text (str): 원본 텍스트
+        ignore_chars (set, optional): 제거할 문자 집합. None 이면 .cfg 에서 로드.
+
+    Returns:
+        str: 처리 불가 문자가 제거된 텍스트
+    """
+    if ignore_chars is None:
+        ignore_chars = load_ignore_chars()
+    if not ignore_chars:
+        return text
+    return ''.join(ch for ch in text if ch not in ignore_chars)
+
+
 def switch_txt(text):
+    # 1) 기존 특수문자 제거
     clean_text = re.sub(r'[<>《》=ㅅ;&ㅁㅇㄴ|+#$@}ㅆ{ㄱㄹㅂㅊㄷㅈ]', '', text)
+    # 2) ignore_chars.cfg 에 등록된 '처리 불가 문자' 자동 제거
+    #    (이전 실행에서 발견되어 자동 저장된 문자들)
+    clean_text = remove_ignore_chars_from_text(clean_text)
     return clean_text
 
 
