@@ -9,3 +9,10 @@ build/
 
 *.zip
 *.wav
+
+# 자동 생성되는 TTS 처리 불가 문자 목록 (실행 중 자동 생성/갱신)
+ignore_chars.cfg
+
+# 청크 임시 텍스트 / 로그
+sptxt_*.txt
+pdf2mp3.log
